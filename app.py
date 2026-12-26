@@ -9,9 +9,11 @@ from urllib.parse import parse_qs, quote_plus, urlparse
 from zoneinfo import ZoneInfo
 
 import feedparser
+import numpy as np
 import requests
 import streamlit as st
 import trafilatura
+from fastembed import TextEmbedding
 from streamlit.runtime.scriptrunner import add_script_run_ctx, get_script_run_ctx
 
 st.set_page_config(page_title="Veille Actu", page_icon="📰", layout="wide",
@@ -26,7 +28,10 @@ HEADERS = {
 }
 GEN, TECH, SCI, ECO = ("Généraliste & International", "Tech & Numérique",
                        "Sciences & Environnement", "Économie & Société")
-BING = "Bing Actualités"
+BING = "Recherches web"
+MODEL = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
+GOOGLE = "https://news.google.com/rss"
+GOOGLE_FR = "hl=fr&gl=FR&ceid=FR:fr"
 COLORS = {GEN: "#1d4ed8", TECH: "#7e22ce", SCI: "#047857", ECO: "#b45309",
           BING: "#0f766e"}
 BING_URL = ("https://www.bing.com/news/search?q={}&format=rss&setlang=en-US"
@@ -34,6 +39,10 @@ BING_URL = ("https://www.bing.com/news/search?q={}&format=rss&setlang=en-US"
 
 # (source, catégorie, langue, URL du flux)
 FEEDS = [
+    ("Google Actualités", GEN, "FR", f"{GOOGLE}?{GOOGLE_FR}"),
+    ("Google Économie", ECO, "FR", f"{GOOGLE}/headlines/section/topic/BUSINESS?{GOOGLE_FR}"),
+    ("Yahoo Actualités", GEN, "FR", "https://fr.news.yahoo.com/rss"),
+    ("Yahoo Finance", ECO, "EN", "https://finance.yahoo.com/news/rssindex"),
     ("Franceinfo", GEN, "FR", "https://www.francetvinfo.fr/titres.rss"),
     ("RFI", GEN, "FR", "https://www.rfi.fr/fr/rss"),
     ("BBC News", GEN, "EN", "https://feeds.bbci.co.uk/news/world/rss.xml"),
@@ -58,7 +67,7 @@ FEEDS = [
 SEARCHES = [
     ("CNBC", "EN", "site:cnbc.com stocks"),
     ("Reuters", "EN", "site:reuters.com stocks"),
-    ("Yahoo Finance", "EN", "site:finance.yahoo.com stocks"),
+    ("Yahoo Finance (Bing)", "EN", "site:finance.yahoo.com stocks"),
     ("Barron's", "EN", "site:barrons.com"),
     ("SpaceX", "EN", "SpaceX"),
     ("Federal Reserve", "EN", "Federal Reserve"),
@@ -124,10 +133,17 @@ def parse_feed(feed: tuple) -> list[dict]:
             publisher = entry.get("news_source") or source
         if not stamp or not link.startswith(("http://", "https://")):
             continue  # sans date fiable, le filtre temporel est impossible
+        title = clean(entry.get("title", "Sans titre"))
+        summary = clean(entry.get("summary", ""))[:500]
+        origin = entry.get("source", {}).get("title")
+        if origin:  # Google et Yahoo indiquent le média d'origine
+            publisher = origin
+        if url.startswith(GOOGLE):
+            title = title.removesuffix(f" - {origin}")
+            summary = ""  # Google ne fournit qu'une liste de liens
         articles.append({
             "source": publisher, "feed": source, "category": category, "lang": lang, "link": link,
-            "title": clean(entry.get("title", "Sans titre")),
-            "summary": clean(entry.get("summary", ""))[:500],
+            "title": title, "summary": summary,
             # feedparser fournit les dates en UTC
             "date": datetime.fromtimestamp(calendar.timegm(stamp), PARIS),
         })
@@ -154,9 +170,20 @@ def fetch_all() -> tuple[list[dict], list[str]]:
 
 
 @st.cache_data(ttl=900, max_entries=100, show_spinner=False)
-def fetch_bing(query: str) -> list[dict]:
-    """Une requête Bing Actualités par recherche."""
-    return parse_feed((BING, BING, "EN", BING_URL.format(quote_plus(query))))
+def fetch_search(query: str) -> list[dict]:
+    """Recherche du mot-clé sur Bing et Google Actualités."""
+    q = quote_plus(query)
+    feeds = [(BING, BING, "EN", BING_URL.format(q)),
+             (BING, GEN, "FR", f"{GOOGLE}/search?q={q}&{GOOGLE_FR}")]
+    found = []
+    for feed in feeds:
+        try:
+            found += parse_feed(feed)
+        except Exception:
+            pass
+    if not found:
+        raise ValueError("aucun résultat")  # non mis en cache
+    return found
 
 
 @st.cache_data(ttl=900, max_entries=200, show_spinner=False)
@@ -235,6 +262,39 @@ def read_article(article: dict) -> None:
     st.link_button("Ouvrir l'article d'origine", article["link"], width="stretch")
 
 
+@st.cache_resource(show_spinner=False)
+def load_model() -> TextEmbedding:
+    """Modèle multilingue gratuit, exécuté sur la machine (sans clé)."""
+    return TextEmbedding(MODEL)
+
+
+@st.cache_data(ttl=900, max_entries=20, show_spinner=False)
+def embed(titles: tuple[str, ...]) -> np.ndarray:
+    vectors = np.array(list(load_model().embed(list(titles))))
+    return vectors / np.linalg.norm(vectors, axis=1, keepdims=True)
+
+
+def group_events(articles: list[dict], threshold: float) -> list[dict]:
+    """Une seule actualité par événement : la première publiée."""
+    if not articles:
+        return []
+    ordered = sorted(articles, key=lambda a: a["date"])
+    vectors = embed(tuple(a["title"] for a in ordered))
+    kept, rows = [], []
+    for i, article in enumerate(ordered):
+        text = f"{article['title']} {article['summary']}"
+        if rows:
+            scores = vectors[rows] @ vectors[i]
+            best = int(scores.argmax())
+            if scores[best] >= threshold:
+                kept[best]["others"].add(article["source"])
+                kept[best]["text"] += f" {text}"
+                continue
+        rows.append(i)
+        kept.append({**article, "others": set(), "text": text})
+    return kept[::-1]
+
+
 def date_label(date: datetime) -> str:
     today = datetime.now(PARIS).date()
     day = "Aujourd'hui" if date.date() == today else "Hier"
@@ -254,6 +314,10 @@ def render_card(article: dict) -> None:
             f'<div class="summary">{e(article["summary"] or "Pas de résumé disponible.")}</div>',
             unsafe_allow_html=True,
         )
+        others = sorted(article.get("others", set()) - {article["source"]})
+        if others:
+            st.caption(f"Premier publié. Aussi chez {len(others)} autre(s) média(s).",
+                       help=", ".join(others))
         if st.button("Lire l'article complet", key=f"read-{article['link']}",
                      type="primary", width="stretch"):
             read_article(article)
@@ -268,7 +332,7 @@ def main() -> None:
         if st.button("Actualiser les flux", icon="🔄"):
             fetch_all.clear()
             extract_article.clear()
-            fetch_bing.clear()
+            fetch_search.clear()
 
     translation = st.toggle("Traduire en français", value=True)
     query = st.text_input("Recherche", placeholder="Mot-clé dans le titre ou le résumé")
@@ -280,25 +344,36 @@ def main() -> None:
                                  placeholder="Toutes les sources")
         lang = st.segmented_control("Langue", ["Toutes", "FR", "EN"], default="Toutes")
 
+    threshold = st.slider(
+        "Regroupement des doublons (plus bas = regroupe davantage)",
+        0.60, 0.95, 0.75, 0.01)
+
     with st.spinner("Chargement des flux…"):
         articles, failed = fetch_all()
 
     if (query or "").strip():
         try:
-            with st.spinner("Recherche sur Bing Actualités…"):
-                found = fetch_bing(query.strip())
+            with st.spinner("Recherche sur Google et Bing…"):
+                found = fetch_search(query.strip())
             known = {a["link"] for a in articles}
             articles = sorted(
                 articles + [a for a in found if a["link"] not in known],
                 key=lambda a: a["date"], reverse=True)
         except Exception:
-            st.caption("Aucun résultat obtenu de Bing Actualités.")
+            st.caption("Aucun résultat obtenu de la recherche web.")
 
     # Filtrage de date appliqué après le cache : reste juste au passage de minuit
     today = datetime.now(PARIS).date()
     yesterday = today - timedelta(days=1)
     days = {"Aujourd'hui": {today}, "Hier": {yesterday}}.get(period, {today, yesterday})
     needle = (query or "").strip().casefold()
+
+    articles = [a for a in articles if a["date"].date() in (today, yesterday)]
+    try:
+        with st.spinner("Regroupement des événements…"):
+            articles = group_events(articles, threshold)
+    except Exception:
+        st.warning("Regroupement indisponible : les doublons sont affichés.")
 
     results = [
         a for a in articles
@@ -307,11 +382,11 @@ def main() -> None:
         and lang in (None, "Toutes", a["lang"])
         and (not sources or a["feed"] in sources)
         and (a["feed"] == BING  # recherche déjà filtrée par Bing
-             or needle in f"{a['title']} {a['summary']}".casefold())
+             or needle in a.get("text", f"{a['title']} {a['summary']}").casefold())
     ]
 
     # Revenir à la première page quand les filtres changent
-    filters = (needle, period, category, lang, tuple(sources))
+    filters = (needle, period, category, lang, tuple(sources), threshold)
     if st.session_state.get("filters") != filters:
         st.session_state.filters = filters
         st.session_state.limit = PAGE_SIZE

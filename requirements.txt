@@ -3,3 +3,4 @@ feedparser==6.0.14
 trafilatura==2.4.0
 requests==2.34.2
 tzdata==2026.6
+fastembed==0.10.0
